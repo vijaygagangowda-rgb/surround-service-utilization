@@ -1,0 +1,26 @@
+# Data (PHI - never commit)
+*.sas7bdat
+*.sas
+*.csv
+!output/tables/*.csv
+
+# R artifacts
+.Rhistory
+.Rdata
+.RData
+.Ruserdata
+*.Rproj.user/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Knit output (regenerate from Rmd)
+code/*.html
+code/*.pdf
+
+# Temporary files
+*.tmp
+*.log
+manuscript/
+manuscript/

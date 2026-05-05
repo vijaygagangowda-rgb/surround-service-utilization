@@ -1,0 +1,5 @@
+Covariate,OR_exch,SE_exch,OR_indep,SE_indep
+Childhood trauma,1.69,0.185,1.66,0.197
+Depression,0.93,0.257,0.82,0.27
+Community poverty,1.41,0.226,1.46,0.231
+Higher education,0.83,0.19,0.81,0.2

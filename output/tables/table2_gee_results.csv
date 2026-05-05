@@ -1,0 +1,11 @@
+Term,OR,CI_low,CI_high,p
+wave 3m,3.76,2.48,5.69,<.001
+wave 6m,3.55,2.39,5.29,<.001
+wave 9m,3.73,2.55,5.44,<.001
+wave 12m,2.78,1.89,4.09,<.001
+wave 15m,2.12,1.46,3.09,<.001
+wave 18m,2.67,1.73,4.11,<.001
+Childhood trauma,1.69,1.17,2.42,.005
+Depression,0.93,0.56,1.54,.78
+Community poverty,1.41,0.9,2.19,.13
+Higher education,0.83,0.57,1.2,.32

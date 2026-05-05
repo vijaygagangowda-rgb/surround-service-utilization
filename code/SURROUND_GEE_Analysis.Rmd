@@ -1,0 +1,286 @@
+---
+title: "SURROUND Service Utilization Analysis"
+subtitle: "GEE Primary Model"
+author: "Gagan Vijay"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float: true
+    number_sections: true
+    theme: flatly
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+source("requirements.R")
+source("utils.R")
+```
+
+# Data Import
+
+```{r import}
+# UPDATE THIS PATH to your local SAS file location
+sas_path <- "path/to/surround10label.sas7bdat"
+stopifnot(file.exists(sas_path))
+
+df_raw <- haven::read_sas(sas_path)
+cat("Raw dimensions:", nrow(df_raw), "rows x", ncol(df_raw), "columns\n")
+
+# Restrict to Phase II
+df_phase2 <- df_raw %>% dplyr::filter(phaseII == 1)
+cat("Phase II participants:", nrow(df_phase2), "\n")
+```
+
+# Study Design Parameters
+
+```{r parameters}
+timepoints <- c("Ph02", "FU03", "FU06", "FU09", "FU12", "FU15", "FU18")
+time_map <- c(Ph02 = 0, FU03 = 3, FU06 = 6, FU09 = 9,
+              FU12 = 12, FU15 = 15, FU18 = 18)
+wave_labels <- c(Ph02 = "Baseline", FU03 = "3 months", FU06 = "6 months",
+                 FU09 = "9 months", FU12 = "12 months", FU15 = "15 months",
+                 FU18 = "18 months")
+
+services <- c("Hv", "Mh", "SUD", "Cm", "ParEd", "Pcafe",
+              "IPV", "Rc", "WIC", "STLCris", "Fb")
+service_labels <- c(
+  "Hv" = "Home Visiting", "Mh" = "Mental Health",
+  "SUD" = "Substance Use Treatment", "Cm" = "Case Management",
+  "ParEd" = "Parent Education", "Pcafe" = "Parent Cafes",
+  "IPV" = "IPV Services", "Rc" = "Reproductive Care",
+  "WIC" = "WIC Program", "STLCris" = "Crisis Nursery",
+  "Fb" = "Fussy Baby Network")
+```
+
+# Baseline Covariates
+
+```{r covariates}
+df_phase2 <- df_phase2 %>%
+  mutate(
+    participant_id = as.factor(identno),
+
+    education_binary = case_when(
+      is.na(educ) ~ NA_character_,
+      educ >= 3   ~ "Higher",
+      educ < 3    ~ "Lower"),
+    education_binary = factor(education_binary, levels = c("Lower", "Higher")),
+
+    poverty_binary = case_when(
+      is.na(commpov)       ~ NA_character_,
+      commpov %in% c(1, 2) ~ "Yes",
+      commpov == 0          ~ "No",
+      TRUE ~ NA_character_),
+    poverty_binary = factor(poverty_binary, levels = c("No", "Yes")),
+
+    depression = case_when(
+      basedep == 1 ~ "Depressed",
+      basedep == 0 ~ "Not depressed",
+      TRUE ~ NA_character_),
+    depression = factor(depression, levels = c("Not depressed", "Depressed")),
+
+    childhood_trauma = case_when(
+      !is.na(CTQ_Positive) & CTQ_Positive == 1 ~ "Trauma history",
+      !is.na(CTQ_Positive) & CTQ_Positive == 0 ~ "No trauma",
+      is.na(CTQ_Positive) & !is.na(anyace) & anyace == 1 ~ "Trauma history",
+      is.na(CTQ_Positive) & !is.na(anyace) & anyace == 0 ~ "No trauma",
+      TRUE ~ NA_character_),
+    childhood_trauma = factor(childhood_trauma, levels = c("No trauma", "Trauma history"))
+  )
+
+cat("Depression:\n"); print(table(df_phase2$depression, useNA = "ifany"))
+cat("\nTrauma:\n"); print(table(df_phase2$childhood_trauma, useNA = "ifany"))
+cat("\nPoverty:\n"); print(table(df_phase2$poverty_binary, useNA = "ifany"))
+cat("\nEducation:\n"); print(table(df_phase2$education_binary, useNA = "ifany"))
+```
+
+# Service Utilization Construction
+
+```{r utilization-construction}
+all_names <- names(df_phase2)
+service_wave_rows <- list()
+wave_outcomes <- list()
+
+for (tp in timepoints) {
+  svc_rows <- list()
+  for (svc in services) {
+    contact_var <- find_exact_var(tp, svc, "contact", all_names)
+    cont_var    <- find_exact_var(tp, svc, "cont", all_names)
+    days_var    <- find_days_var(tp, svc, all_names)
+
+    if (is.na(contact_var) && is.na(cont_var) && is.na(days_var)) next
+
+    raw_contact <- if (!is.na(contact_var)) as_clean_factor_chr(df_phase2[[contact_var]]) else rep(NA_character_, nrow(df_phase2))
+    raw_cont    <- if (!is.na(cont_var))    as_clean_factor_chr(df_phase2[[cont_var]])    else rep(NA_character_, nrow(df_phase2))
+    raw_days    <- if (!is.na(days_var))     df_phase2[[days_var]]                        else rep(NA, nrow(df_phase2))
+
+    contact01 <- if (!is.na(contact_var)) contact_to01(df_phase2[[contact_var]]) else rep(NA_real_, nrow(df_phase2))
+    cont01    <- if (!is.na(cont_var))    cont_to01(df_phase2[[cont_var]])       else rep(NA_real_, nrow(df_phase2))
+    daysn     <- if (!is.na(days_var))    to_num_safe(raw_days)                  else rep(NA_real_, nrow(df_phase2))
+
+    observed_service <- (!is.na(raw_contact) & raw_contact != "") |
+                        (!is.na(raw_cont) & raw_cont != "") |
+                        (!is.na(daysn))
+
+    utilized_service <- dplyr::case_when(
+      !is.na(daysn) & daysn > 0 ~ 1,
+      !is.na(contact01) & contact01 == 1 & !is.na(cont01) & cont01 == 1 ~ 1,
+      observed_service ~ 0,
+      TRUE ~ NA_real_)
+
+    svc_df <- tibble(
+      participant_id = df_phase2$participant_id,
+      timepoint = tp, months = unname(time_map[tp]),
+      wave = unname(wave_labels[tp]),
+      service_code = svc,
+      service_name = dplyr::recode(svc, !!!service_labels),
+      observed_service = observed_service,
+      service_util = utilized_service)
+
+    svc_rows[[svc]] <- svc_df
+    service_wave_rows[[paste(tp, svc, sep = "_")]] <- svc_df
+  }
+
+  if (length(svc_rows) == 0) next
+
+  wave_person <- bind_rows(svc_rows) %>%
+    group_by(participant_id, timepoint, months, wave) %>%
+    summarise(
+      n_services_with_any_field = sum(observed_service, na.rm = TRUE),
+      any_service_util = case_when(
+        n_services_with_any_field == 0 ~ NA_real_,
+        any(service_util == 1, na.rm = TRUE) ~ 1,
+        TRUE ~ 0),
+      .groups = "drop") %>%
+    left_join(
+      df_phase2 %>% select(participant_id, education_binary, poverty_binary, depression, childhood_trauma),
+      by = "participant_id")
+
+  wave_outcomes[[tp]] <- wave_person
+}
+
+util_long <- bind_rows(wave_outcomes) %>%
+  mutate(wave = factor(wave, levels = c("Baseline","3 months","6 months","9 months","12 months","15 months","18 months")))
+```
+
+# Model Dataset
+
+```{r model-data}
+analysis_data <- util_long %>% filter(!is.na(any_service_util))
+
+model_data <- analysis_data %>%
+  filter(!is.na(education_binary), !is.na(poverty_binary),
+         !is.na(depression), !is.na(childhood_trauma)) %>%
+  mutate(
+    wave = forcats::fct_relevel(wave, "Baseline"),
+    education_binary = forcats::fct_relevel(education_binary, "Lower"),
+    poverty_binary = forcats::fct_relevel(poverty_binary, "No"),
+    depression = forcats::fct_relevel(depression, "Not depressed"),
+    childhood_trauma = forcats::fct_relevel(childhood_trauma, "No trauma"),
+    pid_numeric = as.integer(participant_id)) %>%
+  arrange(pid_numeric, months)
+
+cat("Person-wave rows:", nrow(model_data), "\n")
+cat("Unique participants:", n_distinct(model_data$participant_id), "\n")
+```
+
+# Diagnostics
+
+```{r diagnostics}
+# VIF
+vif_model <- glm(any_service_util ~ wave + childhood_trauma + depression +
+                   poverty_binary + education_binary,
+                 data = model_data, family = binomial())
+cat("GVIF values:\n")
+print(car::vif(vif_model))
+
+# Separation check
+all_tabs <- list(
+  table(model_data$any_service_util, model_data$childhood_trauma),
+  table(model_data$any_service_util, model_data$depression),
+  table(model_data$any_service_util, model_data$poverty_binary),
+  table(model_data$any_service_util, model_data$education_binary))
+cat("\nAny zero cells:", any(sapply(all_tabs, function(t) any(t == 0))), "\n")
+```
+
+# Primary Model: GEE
+
+```{r gee-primary}
+gee_exch <- geepack::geeglm(
+  any_service_util ~ wave + childhood_trauma + depression +
+    poverty_binary + education_binary,
+  data = model_data,
+  id = pid_numeric,
+  family = binomial(link = "logit"),
+  corstr = "exchangeable")
+
+summary(gee_exch)
+```
+
+## GEE Odds Ratios
+
+```{r gee-or-table}
+gee_coefs <- summary(gee_exch)$coefficients
+gee_or_table <- data.frame(
+  Term = rownames(gee_coefs),
+  OR = round(exp(gee_coefs[, "Estimate"]), 2),
+  CI_low = round(exp(gee_coefs[, "Estimate"] - 1.96 * gee_coefs[, "Std.err"]), 2),
+  CI_high = round(exp(gee_coefs[, "Estimate"] + 1.96 * gee_coefs[, "Std.err"]), 2),
+  p_value = round(gee_coefs[, "Pr(>|W|)"], 4),
+  row.names = NULL)
+
+gee_or_table
+```
+
+## Working Correlation Sensitivity
+
+```{r sensitivity}
+gee_indep <- geepack::geeglm(
+  any_service_util ~ wave + childhood_trauma + depression +
+    poverty_binary + education_binary,
+  data = model_data, id = pid_numeric,
+  family = binomial(link = "logit"),
+  corstr = "independence")
+
+gee_indep_coefs <- summary(gee_indep)$coefficients
+data.frame(
+  Term = rownames(gee_coefs),
+  OR_exch = round(exp(gee_coefs[, "Estimate"]), 2),
+  SE_exch = round(gee_coefs[, "Std.err"], 3),
+  OR_indep = round(exp(gee_indep_coefs[, "Estimate"]), 2),
+  SE_indep = round(gee_indep_coefs[, "Std.err"], 3))
+```
+
+# Interaction Screening
+
+```{r interactions}
+interaction_terms <- c("childhood_trauma", "depression", "poverty_binary", "education_binary")
+
+gee_screen_results <- lapply(interaction_terms, function(v) {
+  fml <- as.formula(paste0(
+    "any_service_util ~ wave * ", v,
+    " + childhood_trauma + depression + poverty_binary + education_binary"))
+  m_int <- geepack::geeglm(fml, data = model_data, id = pid_numeric,
+    family = binomial(link = "logit"), corstr = "exchangeable")
+  int_coef_names <- grep(paste0("^wave.*:", v, "|^", v, ":wave"),
+    names(coef(m_int)), value = TRUE)
+  beta_int <- coef(m_int)[int_coef_names]
+  V_int <- vcov(m_int)[int_coef_names, int_coef_names]
+  wald_stat <- as.numeric(t(beta_int) %*% solve(V_int) %*% beta_int)
+  wald_p <- pchisq(wald_stat, df = length(int_coef_names), lower.tail = FALSE)
+  tibble(moderator = v, Wald_chi2 = round(wald_stat, 2),
+         df = length(int_coef_names), p_value = round(wald_p, 4))
+})
+
+bind_rows(gee_screen_results) %>%
+  mutate(p_holm = round(p.adjust(p_value, method = "holm"), 4))
+```
+
+# Export
+
+```{r export}
+write.csv(gee_or_table, "../output/tables/table2_gee_results.csv", row.names = FALSE)
+cat("Results exported.\n")
+```
